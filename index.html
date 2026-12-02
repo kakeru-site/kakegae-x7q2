@@ -93,6 +93,24 @@ nav button.on{color:var(--acc)}
 #dlg .row{display:flex;gap:8px;margin-top:14px}.row .btn{flex:1;text-align:center}
 #dlg input{width:100%;padding:12px;border-radius:12px;border:1px solid var(--line);background:#0006;color:var(--ink);font-size:16px}
 #dlg .opt{padding:13px 10px;border-bottom:1px solid var(--line);font-size:15px;width:100%;text-align:left}
+/* files */
+.fbar{display:flex;gap:8px;padding:12px 14px;position:sticky;top:0;background:var(--bg);z-index:2}
+.fbar input{flex:1;min-width:0;padding:11px 12px;border-radius:12px;border:1px solid var(--line);background:#0006;color:var(--ink);font-size:16px}
+.fbar .btn{padding:11px 16px;white-space:nowrap}
+.cell.frow{aspect-ratio:auto;display:flex;align-items:center;gap:12px;padding:10px 14px;background:none;border-bottom:1px solid var(--line);cursor:pointer}
+.frow .fic{width:46px;height:46px;border-radius:10px;background:var(--card);flex:none;display:flex;align-items:center;justify-content:center;font-size:22px;overflow:hidden}
+.frow .fic img{width:100%;height:100%;object-fit:cover}
+.frow .ft{flex:1;min-width:0}
+.frow .ft b{display:block;font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.frow .ft small{display:block;color:var(--sub);font-size:11px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.frow .fav,.frow .cm{position:static;text-shadow:none}
+.frow .chk{left:auto;right:14px;top:50%;transform:translateY(-50%)}
+.sel .frow .ft{padding-right:30px}
+.cell .fnm{position:absolute;left:4px;right:4px;bottom:4px;font-size:11px;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+#vst .pdfw{width:100%;height:100%;display:flex;flex-direction:column}#vst iframe{flex:1;width:100%;border:0;background:#fff}#vst .pdfw small{color:#999;font-size:11px;text-align:center;padding:5px}
+#vst pre{width:100%;height:100%;margin:0;padding:14px;overflow:auto;color:#eee;font-size:13px;white-space:pre-wrap;word-break:break-word;background:#111}
+#vst .fcard{text-align:center;color:#ccc;line-height:1.9;padding:24px}#vst .fcard b{font-size:54px;display:block}
+#dlg .fn{margin-bottom:12px}#dlg .fn small{display:block;color:var(--sub);font-size:12px;margin-bottom:4px;word-break:break-all}
 #toast{position:fixed;left:50%;bottom:140px;transform:translateX(-50%);z-index:70;background:#000c;padding:10px 18px;border-radius:20px;font-size:13px;opacity:0;transition:.25s;pointer-events:none}
 #toast.on{opacity:1}
 </style></head>
@@ -104,7 +122,7 @@ nav button.on{color:var(--acc)}
   <input id="pw" type="password" autocomplete="off" placeholder="合言葉">
   <input id="pw2" class="hide" type="password" autocomplete="off" placeholder="もう一度">
   <div id="lockMsg"></div>
-  <div id="ver" style="position:absolute;bottom:12px;font-size:11px;color:#a99bd088">v14</div>
+  <div id="ver" style="position:absolute;bottom:12px;font-size:11px;color:#a99bd088">v15</div>
   <button class="btn" id="lockGo">開く</button><button class="btn ghost hide" id="faceGo">顔認証で開く</button>
 </div>
 
@@ -115,6 +133,7 @@ nav button.on{color:var(--acc)}
     <button data-t="all"><b>🖼</b>写真</button>
     <button data-t="fav"><b>♡</b>お気に入り</button>
     <button data-t="alb"><b>📁</b>アルバム</button>
+    <button data-t="file"><b>📄</b>ファイル</button>
     <button data-t="up"><b>⬆︎</b>アップ</button>
   </nav>
 </div>
@@ -125,11 +144,12 @@ nav button.on{color:var(--acc)}
   <div class="top"><button id="vClose">✕</button><div class="t" id="vTitle"></div><button id="vInfo">⋯</button></div>
   <div id="vst"></div>
   <div id="vcm"></div>
-  <div class="bot"><button id="vFav">♡</button><button id="vCmt">💬</button><button id="vAlb">📁</button><button id="vDl">⬇︎</button><button id="vDel">🗑</button></div>
+  <div class="bot"><button id="vFav">♡</button><button id="vCmt">💬</button><button id="vRen" class="hide">✎</button><button id="vAlb">📁</button><button id="vDl">⬇︎</button><button id="vDel">🗑</button></div>
 </div>
 <div id="dlg" class="hide"><div class="box" id="dbox"></div></div>
 <div id="toast"></div>
 <input type="file" id="file" accept="image/*,video/*" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0">
+<input type="file" id="file2" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0">
 
-<script type="module" src="app.js?v=14"></script>
+<script type="module" src="app.js?v=15"></script>
 </body></html>

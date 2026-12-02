@@ -13,7 +13,7 @@ const app = initializeApp({
 });
 const db = getFirestore(app), st = getStorage(app);
 const C_META = 'kakegae_meta', C_ITEM = 'kakegae_items', C_ALB = 'kakegae_albums', ST_DIR = 'kakegae/';
-const APP_VER = '14';
+const APP_VER = '15';
 const dbgLog = [];
 function dbg(m) { const d = new Date(); dbgLog.push(String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0') + ' ' + m); while (dbgLog.length > 8) dbgLog.shift(); const b = document.querySelector('#dbgbox'); if (b) b.textContent = dbgLog.join('\n'); }
 const $ = s => document.querySelector(s), enc = new TextEncoder(), dec = new TextDecoder();
@@ -169,6 +169,23 @@ const fmtDay = ms => { const d = new Date(ms); return d.getFullYear() + '年' + 
 const fmtDur = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 const fmtSize = n => n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : (n / 1048576).toFixed(1) + ' MB';
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+/* ファイル(PDF など): 名前・種類・アイコン */
+const extOf = n => { const m = /\.([^./\\]{1,10})$/.exec(n || ''); return m ? m[1].toLowerCase() : ''; };
+const stemOf = n => (n || '').replace(/\.[^./\\]{1,10}$/, '');
+const MIME = { pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv', md: 'text/plain', json: 'application/json', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', zip: 'application/zip', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', heic: 'image/heic', mp4: 'video/mp4', mov: 'video/quicktime' };
+const mimeOf = f => f.type || MIME[extOf(f.name)] || 'application/octet-stream';
+const isPdf = it => it.m.mt === 'application/pdf' || extOf(it.m.n) === 'pdf';
+const isText = it => /^text\/|json/.test(it.m.mt || '');
+function fIcon(it) {
+  const e = extOf(it.m.n), mt = it.m.mt || '';
+  if (isPdf(it)) return '📕'; if (mt.startsWith('image/')) return '🖼'; if (mt.startsWith('video/')) return '🎬'; if (mt.startsWith('audio/')) return '🎵';
+  if (/^(xls|xlsx|csv|numbers)$/.test(e)) return '📊'; if (/^(ppt|pptx|key)$/.test(e)) return '📽'; if (/^(zip|rar|7z|lzh)$/.test(e)) return '🗜'; return '📄';
+}
+const titleOf = it => it.m.ti || stemOf(it.m.n) || it.id;
+function saveName(it) {   // 保存するときの名前(付けた名前 + 元の拡張子)
+  const e = extOf(it.m.n); if (!it.m.ti) return it.m.n || it.id;
+  return e && extOf(it.m.ti) !== e ? it.m.ti + '.' + e : it.m.ti;
+}
 function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), 2400); }
 function go(t, alb) {
   tab = t; curAlb = alb || null; selMode = false; picked.clear();
@@ -199,15 +216,17 @@ $('#allBtn').onclick = () => { const L = list(); if (picked.size >= L.length) pi
 function list() {
   if (tab === 'fav') return items.filter(i => i.m.fav);
   if (tab === 'alb' && curAlb) return items.filter(i => i.m.alb === curAlb);
-  return items;
+  if (tab === 'file') { const q = fq.trim().toLowerCase(); return items.filter(i => i.m.t === 'f' && (!q || (titleOf(i) + ' ' + (i.m.n || '') + ' ' + (i.m.c || '')).toLowerCase().includes(q))); }
+  return items.filter(i => i.m.t !== 'f');
 }
 function render() {
-  const main = $('#main'), canSel = tab === 'all' || tab === 'fav' || curAlb, sel = selMode && canSel;
+  const main = $('#main'), canSel = tab === 'all' || tab === 'fav' || tab === 'file' || curAlb, sel = selMode && canSel;
   $('#selBtn').classList.toggle('hide', !canSel);
   $('#selBtn').textContent = sel ? 'やめる' : '選択'; $('#allBtn').classList.toggle('hide', !sel);
   $('#selbar').classList.toggle('hide', !sel); main.style.paddingBottom = sel ? '70px' : '0';
   if (tab === 'up') { $('#ttl').textContent = 'アップロード'; return renderUp(); }
   if (tab === 'alb' && !curAlb) { $('#ttl').textContent = 'アルバム'; return renderAlbums(); }
+  if (tab === 'file') { $('#ttl').textContent = curTitle = 'ファイル'; updSel(); return renderFiles(sel); }
   const alb = curAlb && albums.find(a => a.id === curAlb);
   $('#ttl').textContent = curTitle = tab === 'fav' ? 'お気に入り' : alb ? alb.name : '写真';
   $('#allBtn').classList.toggle('hide', !sel); updSel();
@@ -218,13 +237,13 @@ function render() {
   for (const it of L) {
     const day = fmtDay(it.m.d);
     if (day !== last) { if (last) h += '</div>'; h += '<div class="day">' + day + '</div><div class="grid">'; last = day; }
-    h += '<div class="cell' + (picked.has(it.id) ? ' picked' : '') + '" data-id="' + it.id + '"><img alt="">' + (it.m.t === 'v' ? '<span class="dur">▶ ' + fmtDur(it.m.dur || 0) + '</span>' : '') + (it.m.fav ? '<span class="fav">💗</span>' : '') + (it.m.c ? '<span class="cm">💬</span>' : '') + '<span class="chk">' + (picked.has(it.id) ? '✓' : '') + '</span></div>';
+    h += '<div class="cell' + (picked.has(it.id) ? ' picked' : '') + '" data-id="' + it.id + '"><img alt="">' + (it.m.t === 'v' ? '<span class="dur">▶ ' + fmtDur(it.m.dur || 0) + '</span>' : '') + (it.m.t === 'f' ? '<span class="fnm">' + esc(titleOf(it)) + '</span>' : '') + (it.m.fav ? '<span class="fav">💗</span>' : '') + (it.m.c ? '<span class="cm">💬</span>' : '') + '<span class="chk">' + (picked.has(it.id) ? '✓' : '') + '</span></div>';
   }
   h += '</div></div>'; main.innerHTML = h;
   const byId = new Map(L.map(i => [i.id, i]));
   main.querySelectorAll('.cell').forEach(c => {
     const it = byId.get(c.dataset.id), img = c.querySelector('img');
-    if (!it.tb) { img.remove(); c.insertAdjacentHTML('afterbegin', '<span class="ph0">' + (it.m.t === 'v' ? '🎬' : '🖼') + '</span>'); }
+    if (!it.tb) { img.remove(); c.insertAdjacentHTML('afterbegin', '<span class="ph0">' + (it.m.t === 'f' ? fIcon(it) : it.m.t === 'v' ? '🎬' : '🖼') + '</span>'); }
     if (it._u) img.src = it._u; else { const p = thumbOf(it); if (p) Promise.resolve(p).then(u => { if (u && c.isConnected) img.src = u; }); }
     c.onclick = () => {
       const id = c.dataset.id;
@@ -238,6 +257,52 @@ function render() {
 }
 const albumBar = () => '<div class="albbar"><button class="btn ghost" id="albBack">‹ 戻る</button><button class="btn ghost" id="albRen">名前</button><button class="btn ghost" id="albDel">アルバムを削除</button></div>';
 function bindAlbBar(alb) { if (!alb) return; $('#albBack').onclick = () => go('alb'); $('#albRen').onclick = () => renameAlbum(alb); $('#albDel').onclick = () => deleteAlbum(alb); }
+/* ---------- ファイル(PDF など)の一覧 ---------- */
+let fq = '';
+function renderFiles(sel) {
+  const main = $('#main'), L = list(), all = items.filter(i => i.m.t === 'f');
+  let h = '<div class="fbar"><input id="fq" type="search" placeholder="名前で探す" value="' + esc(fq) + '"><button class="btn" id="fAdd">＋ 追加</button></div><div id="jobs" style="padding:0 14px"></div>';
+  if (!all.length) h += '<div class="empty">PDF や書類などのファイルを入れられます<br>「＋ 追加」から選んで、名前を付けてください</div>';
+  else if (!L.length) h += '<div class="empty">「' + esc(fq) + '」に合うファイルはありません</div>';
+  else {
+    h += '<div class="' + (sel ? 'sel' : '') + '">';
+    for (const it of L) h += '<div class="cell frow' + (picked.has(it.id) ? ' picked' : '') + '" data-id="' + it.id + '"><span class="fic">' + (it.tb ? '<img alt="">' : fIcon(it)) + '</span><div class="ft"><b>' + esc(titleOf(it)) + '</b><small>' + esc(it.m.n || '') + ' · ' + fmtSize(it.m.s || 0) + ' · ' + fmtDay(it.m.d) + '</small></div>' + (it.m.fav ? '<span class="fav">💗</span>' : '') + (it.m.c ? '<span class="cm">💬</span>' : '') + '<span class="chk">' + (picked.has(it.id) ? '✓' : '') + '</span></div>';
+    h += '</div>';
+  }
+  main.innerHTML = h;
+  const qi = $('#fq'); qi.oninput = () => { fq = qi.value; const y = qi.selectionStart; renderFiles(sel); const n = $('#fq'); n.focus(); try { n.setSelectionRange(y, y); } catch (e) { } };
+  $('#fAdd').onclick = pickDocs;
+  const byId = new Map(L.map(i => [i.id, i]));
+  main.querySelectorAll('.frow').forEach(c => {
+    const it = byId.get(c.dataset.id), img = c.querySelector('img');
+    if (img) { if (it._u) img.src = it._u; else Promise.resolve(thumbOf(it)).then(u => { if (u && c.isConnected) img.src = u; }); }
+    c.onclick = () => { if (dragSkip) return; if (sel) setPicked(c, !picked.has(it.id)); else openViewer(L, it.id); };
+  });
+  if (sel) bindDragSelect(main);
+  drawJobs();
+}
+function pickDocs() { $('#file2').click(); }
+function takeDocs() {
+  const inp = $('#file2'), fs = [...(inp.files || [])]; if (!fs.length) return; inp.value = '';
+  nameDocs(fs);
+}
+$('#file2').addEventListener('change', takeDocs);
+function nameDocs(fs) {   // 選んだファイルそれぞれに名前を付けてから送る
+  let h = '<h3>名前を付けてください</h3><div class="note" style="padding-top:0">あとから変えることもできます</div>';
+  fs.forEach((f, i) => { h += '<div class="fn"><small>' + fIcon({ m: { n: f.name, mt: mimeOf(f) } }) + ' ' + esc(f.name) + '(' + fmtSize(f.size) + ')</small><input data-i="' + i + '" maxlength="100" value="' + esc(stemOf(f.name)) + '"></div>'; });
+  h += '<div class="row"><button class="btn ghost" id="dNo">やめる</button><button class="btn" id="dOk">' + fs.length + '件をアップロード</button></div>';
+  const b = dlg(h);
+  b.querySelector('#dNo').onclick = closeDlg;
+  b.querySelector('#dOk').onclick = () => {
+    const ins = [...b.querySelectorAll('input[data-i]')];
+    for (const x of ins) { const f = fs[+x.dataset.i]; jobs.push({ f, ti: x.value.trim() || stemOf(f.name), kind: 'f', st: 'wait', p: 0 }); }
+    closeDlg(); toast(fs.length + '件の送信を始めます'); if (tab !== 'file') go('file'); else render(); runJobs();
+  };
+}
+async function renameFile(it) {
+  const n = await ask('ファイルの名前', titleOf(it), 100); if (!n || n === it.m.ti) return;
+  it.m.ti = n; try { await saveMeta(it); toast('名前を変えました'); } catch (e) { toast('保存できませんでした'); }
+}
 function renderAlbums() {
   let h = '<div class="albs">';
   for (const a of albums) { const mem = items.filter(i => i.m.alb === a.id), cv = mem[0]; h += '<div class="alb" data-id="' + a.id + '"><div class="cv">' + (cv && cv.tb ? '<img alt="" data-cv="' + cv.id + '">' : '📁') + '</div><div class="nm">' + esc(a.name) + '<small>' + mem.length + '枚</small></div></div>'; }
@@ -252,15 +317,15 @@ function renderAlbums() {
 function dlg(html) { $('#dbox').innerHTML = html; $('#dlg').classList.remove('hide'); return $('#dbox'); }
 function closeDlg() { $('#dlg').classList.add('hide'); $('#dbox').innerHTML = ''; }
 $('#dlg').onclick = e => { if (e.target.id === 'dlg') { closeDlg(); if (dlg.resolve) dlg.resolve(null); } };
-function ask(title, val) { return new Promise(res => { dlg.resolve = res; const b = dlg('<h3>' + title + '</h3><input id="dIn" value="' + esc(val) + '" maxlength="30"><div class="row"><button class="btn ghost" id="dNo">やめる</button><button class="btn" id="dOk">決める</button></div>'); const i = b.querySelector('#dIn'); setTimeout(() => i.focus(), 50); b.querySelector('#dNo').onclick = () => { closeDlg(); res(null); }; b.querySelector('#dOk').onclick = () => { closeDlg(); res(i.value.trim() || null); }; }); }
+function ask(title, val, max) { return new Promise(res => { dlg.resolve = res; const b = dlg('<h3>' + title + '</h3><input id="dIn" value="' + esc(val) + '" maxlength="' + (max || 30) + '"><div class="row"><button class="btn ghost" id="dNo">やめる</button><button class="btn" id="dOk">決める</button></div>'); const i = b.querySelector('#dIn'); setTimeout(() => i.focus(), 50); b.querySelector('#dNo').onclick = () => { closeDlg(); res(null); }; b.querySelector('#dOk').onclick = () => { closeDlg(); res(i.value.trim() || null); }; }); }
 function confirmDlg(title, okLabel, danger) { return new Promise(res => { dlg.resolve = res; const b = dlg('<h3 style="white-space:pre-line">' + title + '</h3><div class="row"><button class="btn ghost" id="dNo">やめる</button><button class="btn' + (danger ? ' danger' : '') + '" id="dOk">' + okLabel + '</button></div>'); b.querySelector('#dNo').onclick = () => { closeDlg(); res(false); }; b.querySelector('#dOk').onclick = () => { closeDlg(); res(true); }; }); }
 function pickAlbum() { return new Promise(res => { dlg.resolve = res; let h = '<h3>どのアルバムに入れますか?</h3>'; for (const a of albums) h += '<button class="opt" data-id="' + a.id + '">📁 ' + esc(a.name) + '</button>'; h += '<button class="opt" data-id="__new">＋ 新しいアルバム</button><button class="opt" data-id="__none">アルバムから外す</button>'; const b = dlg(h); b.querySelectorAll('.opt').forEach(o => o.onclick = async () => { const id = o.dataset.id; closeDlg(); if (id === '__new') { const n = await ask('アルバムの名前', ''); res(n ? (await newAlbum(n)).id : null); } else res(id); }); }); }
 
 /* ---------- 設定(保存容量・顔認証) ---------- */
 $('#setBtn').onclick = () => {
-  const n = items.length, vids = items.filter(i => i.m.t === 'v').length, size = items.reduce((s, i) => s + (i.m.s || 0), 0);
+  const n = items.length, vids = items.filter(i => i.m.t === 'v').length, docs = items.filter(i => i.m.t === 'f').length, size = items.reduce((s, i) => s + (i.m.s || 0), 0);
   const yen = size / 1073741824 * 3.5;
-  const b = dlg('<h3>保存容量 <small style="color:var(--sub);font-weight:400">(版 v' + APP_VER + ')</small></h3><div class="stat"><div class="big">' + fmtSize(size) + '</div><div>写真 ' + (n - vids) + '枚 / 動画 ' + vids + '本(計 ' + n + '件)</div><div class="mut">料金の目安: 月 約' + (yen < 1 ? '1円未満' : Math.round(yen) + '円') + '(1GBあたり約3.5円で計算)<br>※正確な使用量は Firebase コンソールの Storage で確認できます</div></div>' +
+  const b = dlg('<h3>保存容量 <small style="color:var(--sub);font-weight:400">(版 v' + APP_VER + ')</small></h3><div class="stat"><div class="big">' + fmtSize(size) + '</div><div>写真 ' + (n - vids - docs) + '枚 / 動画 ' + vids + '本 / ファイル ' + docs + '件(計 ' + n + '件)</div><div class="mut">料金の目安: 月 約' + (yen < 1 ? '1円未満' : Math.round(yen) + '円') + '(1GBあたり約3.5円で計算)<br>※正確な使用量は Firebase コンソールの Storage で確認できます</div></div>' +
     '<h3 style="margin-top:18px">端末のキャッシュ</h3><div class="mut" id="cacheLine" style="line-height:1.8">計算中…</div><button class="opt" id="ccBtn">キャッシュを消す(次に見るとき、また読み込みます)</button>' +
     '<h3 style="margin-top:18px">ロック</h3>' +
     '<button class="opt" id="fidBtn">' + (fid ? '✓ 顔認証で開く: オン(押すとオフ)' : '顔認証(Face ID)で開けるようにする') + '</button><button class="opt" id="zipBtn">💾 全部まとめて ZIP で保存(パソコン用)</button><button class="opt" id="lkBtn">今すぐロックする</button><div class="row"><button class="btn ghost" id="dNo">閉じる</button></div>');
@@ -299,7 +364,7 @@ async function download(its) {
     try {
       toast('保存の準備中…');
       const u8 = await fetchPlain(it), u = URL.createObjectURL(new Blob([u8], { type: it.m.mt || 'application/octet-stream' })), a = document.createElement('a');
-      a.href = u; a.download = it.m.n || it.id; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 30000);
+      a.href = u; a.download = saveName(it); document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 30000);
     } catch (e) { toast('保存できませんでした'); }
   }
 }
@@ -329,18 +394,30 @@ function openViewer(L, id) { vList = L; vIdx = L.findIndex(i => i.id === id); $(
 async function showV() {
   const it = vList[vIdx]; if (!it) return closeV();
   const tok = ++vToken, vst = $('#vst');
-  $('#vTitle').textContent = fmtDay(it.m.d) + '  (' + (vIdx + 1) + '/' + vList.length + ')';
+  const isF = it.m.t === 'f';
+  $('#vTitle').textContent = (isF ? titleOf(it) : fmtDay(it.m.d)) + '  (' + (vIdx + 1) + '/' + vList.length + ')';
+  $('#vRen').classList.toggle('hide', !isF);
   $('#vFav').textContent = it.m.fav ? '💗' : '♡'; showCmt(it);
   const th = it._u || '';
   vst.innerHTML = (th ? '<img class="ph" src="' + th + '">' : '<div class="ld">開いています…</div>') + (vIdx > 0 ? '<button class="arr l" id="vPrev">‹</button>' : '') + (vIdx < vList.length - 1 ? '<button class="arr r" id="vNext">›</button>' : '');
   const pv = $('#vPrev'), nx = $('#vNext'); if (pv) pv.onclick = () => { vIdx--; showV(); }; if (nx) nx.onclick = () => { vIdx++; showV(); };
   try {
     const u8 = await fetchPlain(it); if (tok !== vToken) return;
-    const u = blobUrl(u8, it.m.mt || (it.m.t === 'v' ? 'video/mp4' : 'image/jpeg')), el = document.createElement(it.m.t === 'v' ? 'video' : 'img');
-    el.src = u; if (it.m.t === 'v') { el.controls = true; el.playsInline = true; if (!it.tb || !it.m.dur) backfillVideo(it, u); }
+    let el;
+    if (isF) el = fileView(it, u8);
+    else { const u = blobUrl(u8, it.m.mt || (it.m.t === 'v' ? 'video/mp4' : 'image/jpeg')); el = document.createElement(it.m.t === 'v' ? 'video' : 'img');
+      el.src = u; if (it.m.t === 'v') { el.controls = true; el.playsInline = true; if (!it.tb || !it.m.dur) backfillVideo(it, u); } }
     const old = vst.querySelector('.ph,.ld'); if (old) old.replaceWith(el); else vst.prepend(el);
-    const nx2 = vList[vIdx + 1]; if (nx2 && nx2.m.t !== 'v') fetchPlain(nx2).catch(() => { });   // 先読みは「次の1枚」だけ(通信をへらす)
+    const nx2 = vList[vIdx + 1]; if (nx2 && nx2.m.t === 'i') fetchPlain(nx2).catch(() => { });   // 先読みは「次の1枚」だけ(通信をへらす)
   } catch (e) { if (tok === vToken) { const l = vst.querySelector('.ld,.ph'); if (l) l.outerHTML = '<div class="ld">開けませんでした</div>'; } }
+}
+function fileView(it, u8) {   // ファイルの中身を見せる。見せられない種類は「保存して開く」案内
+  const mt = it.m.mt || 'application/octet-stream', u = blobUrl(u8, isPdf(it) ? 'application/pdf' : mt);
+  if (isPdf(it)) { const w = document.createElement('div'); w.className = 'pdfw'; w.innerHTML = '<iframe></iframe><small>うまく表示されないときは、下の ⬇︎ で保存すると開けます</small>'; const f = w.firstChild; f.src = u; f.title = titleOf(it); return w; }
+  if (mt.startsWith('image/')) { const i = document.createElement('img'); i.src = u; return i; }
+  if (mt.startsWith('video/') || mt.startsWith('audio/')) { const v = document.createElement(mt.startsWith('video/') ? 'video' : 'audio'); v.src = u; v.controls = true; v.playsInline = true; return v; }
+  if (isText(it) && u8.length < 2 * 1048576) { const p = document.createElement('pre'); p.textContent = dec.decode(u8); return p; }
+  const d = document.createElement('div'); d.className = 'fcard'; d.innerHTML = '<b>' + fIcon(it) + '</b>' + esc(titleOf(it)) + '<br><small>' + esc(it.m.n || '') + ' · ' + fmtSize(it.m.s || 0) + '</small><br><br>この種類は、ここでは表示できません<br>下の ⬇︎ で保存すると開けます'; return d;
 }
 async function backfillVideo(it, u) {   // サムネイルか長さが空の動画は、開いたときに埋める
   const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = u;
@@ -367,8 +444,9 @@ $('#vClose').onclick = closeV;
 $('#vFav').onclick = async () => { const it = vList[vIdx]; await toggleFav([it]); $('#vFav').textContent = it.m.fav ? '💗' : '♡'; };
 $('#vAlb').onclick = async () => { const it = vList[vIdx], id = await pickAlbum(); if (id == null) return; if (id === '__none') delete it.m.alb; else it.m.alb = id; await saveMeta(it); toast('移動しました'); };
 $('#vDl').onclick = () => download([vList[vIdx]]);
-$('#vDel').onclick = async () => { const it = vList[vIdx]; if (!await confirmDlg('この写真を削除しますか?\nもとには戻せません', '削除', true)) return; await removeItems([it]); vList = vList.filter(i => i.id !== it.id); if (vIdx >= vList.length) vIdx = vList.length - 1; vList.length ? showV() : closeV(); };
-$('#vInfo').onclick = () => { const it = vList[vIdx]; dlg('<h3>' + esc(it.m.n || '') + '</h3><div style="color:var(--sub);line-height:1.9;font-size:14px">' + fmtDay(it.m.d) + ' ' + new Date(it.m.d).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) + '<br>' + (it.m.w ? it.m.w + '×' + it.m.h + '<br>' : '') + fmtSize(it.m.s || 0) + '</div><div class="row"><button class="btn ghost" id="dNo">閉じる</button></div>').querySelector('#dNo').onclick = closeDlg; };
+$('#vRen').onclick = async () => { const it = vList[vIdx]; if (!it) return; await renameFile(it); showV(); };
+$('#vDel').onclick = async () => { const it = vList[vIdx]; if (!await confirmDlg((it.m.t === 'f' ? '「' + titleOf(it) + '」' : 'この写真') + 'を削除しますか?\nもとには戻せません', '削除', true)) return; await removeItems([it]); vList = vList.filter(i => i.id !== it.id); if (vIdx >= vList.length) vIdx = vList.length - 1; vList.length ? showV() : closeV(); };
+$('#vInfo').onclick = () => { const it = vList[vIdx]; dlg('<h3>' + esc(it.m.t === 'f' ? titleOf(it) : it.m.n || '') + '</h3><div style="color:var(--sub);line-height:1.9;font-size:14px">' + (it.m.t === 'f' ? '元のファイル名: ' + esc(it.m.n || '') + '<br>追加した日: ' : '') + fmtDay(it.m.d) + ' ' + new Date(it.m.d).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) + '<br>' + (it.m.w ? it.m.w + '×' + it.m.h + '<br>' : '') + fmtSize(it.m.s || 0) + '</div><div class="row"><button class="btn ghost" id="dNo">閉じる</button></div>').querySelector('#dNo').onclick = closeDlg; };
 let tx0 = 0; $('#vst').addEventListener('touchstart', e => tx0 = e.touches[0].clientX, { passive: true });
 $('#vst').addEventListener('touchend', e => { const dx = e.changedTouches[0].clientX - tx0; if (Math.abs(dx) > 60) { if (dx < 0 && vIdx < vList.length - 1) { vIdx++; showV(); } else if (dx > 0 && vIdx > 0) { vIdx--; showV(); } } });
 document.addEventListener('keydown', e => { if ($('#viewer').classList.contains('hide')) return; if (e.key === 'Escape') closeV(); if (e.key === 'ArrowLeft' && vIdx > 0) { vIdx--; showV(); } if (e.key === 'ArrowRight' && vIdx < vList.length - 1) { vIdx++; showV(); } });
@@ -391,7 +469,7 @@ function loadThumb(img, f) {
 }
 function renderUp() {
   const main = $('#main');
-  const pickBox = '<div class="drop' + (staged.length ? ' small' : '') + '">' + (staged.length ? '' : '写真や動画を選んでください<br>まとめて何枚でも選べます<br>保存済みの写真は自動で外れます<br>') + '<button class="btn" id="pick">' + (staged.length ? '追加で選ぶ' : '選ぶ') + '</button></div>';
+  const pickBox = '<div class="drop' + (staged.length ? ' small' : '') + '">' + (staged.length ? '' : '写真や動画を選んでください<br>まとめて何枚でも選べます<br>保存済みの写真は自動で外れます<br><small>PDF などのファイルは「ファイル」タブから入れられます</small><br>') + '<button class="btn" id="pick">' + (staged.length ? '追加で選ぶ' : '選ぶ') + '</button></div>';
   if (!staged.length) {
     main.innerHTML = '<div class="up">' + (stageSkipped ? '<div class="note">保存済みの ' + stageSkipped + '件は外しました</div>' : '') + pickBox + '<div id="jobs"></div></div>';
     $('#pick').onclick = pickFiles; dbgBox(); drawJobs(); return;
@@ -429,7 +507,7 @@ function drawJobsNow() {
   const done = cnt.ok + cnt.dup + cnt.err, pct = Math.round(done / jobs.length * 100);
   let h = '<div class="sum"><div class="bar big"><i style="width:' + pct + '%"></i></div><div class="sumt">' + done + ' / ' + jobs.length + '件 処理済み(完了 ' + cnt.ok + (cnt.dup ? ' / 保存済み ' + cnt.dup : '') + (cnt.err ? ' / 失敗 ' + cnt.err : '') + ')</div>' + (cnt.err && !cnt.run && !cnt.wait ? '<button class="btn" id="retry" style="margin:8px 0">失敗した ' + cnt.err + '件をもう一度送る</button>' : '') + (cnt.run + cnt.wait ? '<div class="sumt">アップ中は、この画面を開いたままにしてください</div>' : '') + '</div>';
   const show = jobs.filter(x => x.st === 'run' || x.st === 'err').slice(0, 12);
-  h += show.map(x => '<div class="job"><span class="n">' + esc(x.f.name) + '</span><span class="s ' + x.st + '">' + lab[x.st] + '</span></div>' + (x.err ? '<div class="jerr">' + esc(String(x.err).slice(0, 80)) + '</div>' : '') + (x.st === 'run' ? '<div class="bar"><i style="width:' + Math.round(x.p) + '%"></i></div>' : '')).join('');
+  h += show.map(x => '<div class="job"><span class="n">' + esc(x.ti || x.f.name) + '</span><span class="s ' + x.st + '">' + lab[x.st] + '</span></div>' + (x.err ? '<div class="jerr">' + esc(String(x.err).slice(0, 80)) + '</div>' : '') + (x.st === 'run' ? '<div class="bar"><i style="width:' + Math.round(x.p) + '%"></i></div>' : '')).join('');
   j.innerHTML = h;
   const r = $('#retry'); if (r) r.onclick = () => { jobs.forEach(x => { if (x.st === 'err') { x.st = 'wait'; x.err = ''; x.tries = 0; } }); runJobs(); };
 }
@@ -460,12 +538,13 @@ async function runJobs() {
         const id = j.id = hex(new Uint8Array(await crypto.subtle.sign('HMAC', HKEY, buf)));
         if (seen.has(id)) { j.st = 'dup'; drawJobs(); return; }
         seen.add(id);
-        const isV = j.f.type.startsWith('video/');
-        const infoP = isV ? videoInfo(j.f) : imageInfo(j.f, buf);                                   // 重複確認と同時に進める
+        const kind = j.kind || (j.f.type.startsWith('video/') ? 'v' : 'i'), isV = kind === 'v', mt = mimeOf(j.f);
+        const infoP = kind === 'f' ? (mt.startsWith('image/') ? imageInfo(j.f, buf).then(r => ({ w: r.w, h: r.h, thumb: r.thumb })) : Promise.resolve({})) : isV ? videoInfo(j.f) : imageInfo(j.f, buf);                                   // 重複確認と同時に進める
         const remote = await getDoc(doc(db, C_ITEM, id));
         if (remote.exists() && !remote.data().del) { j.st = 'dup'; drawJobs(); return; }
         const [info, sealed] = await Promise.all([infoP, seal(buf)]); j.p = 15; drawJobs();
-        const m = { n: j.f.name, t: isV ? 'v' : 'i', mt: j.f.type, s: j.f.size, w: info.w, h: info.h, d: info.d || j.f.lastModified || Date.now(), dur: info.dur };
+        const m = { n: j.f.name, t: kind, mt, s: j.f.size, w: info.w, h: info.h, d: kind === 'f' ? Date.now() : info.d || j.f.lastModified || Date.now(), dur: info.dur };
+        if (kind === 'f') m.ti = j.ti || stemOf(j.f.name);
         if (!m.w) { delete m.w; delete m.h; } if (!m.dur) delete m.dur;
         const [th, meta] = await Promise.all([info.thumb ? seal(info.thumb) : null, sealJson(m)]);
         const tb = th ? b64(th) : '';
@@ -487,6 +566,7 @@ async function runJobs() {
   await Promise.all([worker(), worker(), worker(), worker()]);
   clearInterval(t); drawJobs(); running = false; try { wl && wl.release(); } catch (e) { }
   const ok = jobs.filter(x => x.st === 'ok').length; if (ok) toast(ok + '件を保存しました');
+  if (tab === 'file' && $('#viewer').classList.contains('hide') && $('#dlg').classList.contains('hide') && document.activeElement !== $('#fq')) render();   // ファイル一覧に今入れた分を出す
 }
 /* サムネイル・サイズ・撮影日 */
 function drawThumb(src, w, h) {
@@ -561,7 +641,7 @@ async function backupZip() {
   const box = dlg('<h3>ZIP を作っています</h3><div class="stat"><div class="big" id="zN">0 / ' + list.length + '</div><div class="bar big" style="margin:10px 0"><i id="zBar"></i></div><div class="mut" id="zInfo">この画面を開いたままにしてください</div></div><div class="row"><button class="btn ghost" id="zCancel">やめる</button></div>');
   box.querySelector('#zCancel').onclick = () => { cancel = true; };
   const info = t => { const e = $('#zInfo'); if (e) e.textContent = t; };
-  const failed = [], used = new Set(), rows = ['保存名,元のファイル名,撮影日時,アルバム,お気に入り,コメント'], csv = v => '"' + String(v).replace(/"/g, '""') + '"';
+  const failed = [], used = new Set(), rows = ['保存名,名前,元のファイル名,撮影日時,アルバム,お気に入り,コメント'], csv = v => '"' + String(v).replace(/"/g, '""') + '"';
   const albName = id => (albums.find(a => a.id === id) || {}).name || '';
   try {
     const zip = new ZipWriter(sink, {});
@@ -581,11 +661,11 @@ async function backupZip() {
       info('取り込み中: ' + (it.m.n || '') + '(' + fmtSize(it.m.s || 0) + ')  ' + fmtSize(bytes) + ' / 約 ' + fmtSize(total));
       try {
         const u8 = await p, d = new Date(it.m.d || 0);
-        let base = (it.m.n || it.id).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
-        let nm = d.getFullYear() + '-' + p2(d.getMonth() + 1) + '/' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '_' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '_' + base;
+        let base = (it.m.t === 'f' ? saveName(it) : it.m.n || it.id).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+        let nm = it.m.t === 'f' ? 'ファイル/' + base : d.getFullYear() + '-' + p2(d.getMonth() + 1) + '/' + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '_' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '_' + base;
         for (let k = 2; used.has(nm); k++) nm = nm.replace(/(\.[^./]*)?$/, '_' + k + '$1');
         used.add(nm); await zip.add(nm, u8, it.m.d || Date.now()); bytes += u8.length;
-        rows.push([csv(nm), csv(it.m.n || ''), csv(d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes())), csv(albName(it.m.alb)), it.m.fav ? '1' : '', csv(it.m.c || '')].join(','));
+        rows.push([csv(nm), csv(it.m.t === 'f' ? titleOf(it) : ''), csv(it.m.n || ''), csv(d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes())), csv(albName(it.m.alb)), it.m.fav ? '1' : '', csv(it.m.c || '')].join(','));
       } catch (e) { failed.push((it.m.n || it.id) + '  ' + (e.message || e)); }
       done++; const n = $('#zN'); if (n) n.textContent = done + ' / ' + list.length; const bar = $('#zBar'); if (bar) bar.style.width = Math.round(done / list.length * 100) + '%'; info(fmtSize(bytes) + ' / 約 ' + fmtSize(total) + '  この画面を開いたままにしてください');
     }
