@@ -13,7 +13,7 @@ const app = initializeApp({
 });
 const db = getFirestore(app), st = getStorage(app);
 const C_META = 'kakegae_meta', C_ITEM = 'kakegae_items', C_ALB = 'kakegae_albums', ST_DIR = 'kakegae/';
-const APP_VER = '15';
+const APP_VER = '16';
 const dbgLog = [];
 function dbg(m) { const d = new Date(); dbgLog.push(String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0') + ' ' + m); while (dbgLog.length > 8) dbgLog.shift(); const b = document.querySelector('#dbgbox'); if (b) b.textContent = dbgLog.join('\n'); }
 const $ = s => document.querySelector(s), enc = new TextEncoder(), dec = new TextDecoder();
@@ -63,30 +63,42 @@ async function cacheBytes() { try { await cacheLoad(); let t = 0; cacheIdx.forEa
 const b64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 const hex = u8 => [...u8].map(x => x.toString(16).padStart(2, '0')).join('');
-let KEY = null, HKEY = null;
-async function derive(pass, salt) {
+/* 鍵のしくみ
+   - データの鍵(RAW: 64バイト)で写真を暗号化する。最初の合言葉から作った値が、そのままデータの鍵
+   - 合言葉を変えたら、データの鍵を「新しい合言葉の鍵」で包んで meta.wrap に置く(写真はかけ直さない) */
+let KEY = null, HKEY = null, RAW = null, PW = null;
+async function deriveBits(pass, salt) {
   const base = await crypto.subtle.importKey('raw', enc.encode(pass.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']);
-  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, base, 512));
-  KEY = await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']);
-  HKEY = await crypto.subtle.importKey('raw', bits.slice(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, base, 512));
 }
-async function seal(u8) { const iv = crypto.getRandomValues(new Uint8Array(12)), ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, KEY, u8)); const o = new Uint8Array(12 + ct.length); o.set(iv); o.set(ct, 12); return o; }
-async function open(u8) { return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.subarray(0, 12) }, KEY, u8.subarray(12))); }
+const aesKey = b => crypto.subtle.importKey('raw', b, 'AES-GCM', false, ['encrypt', 'decrypt']);
+const hmacKey = b => crypto.subtle.importKey('raw', b, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+async function setKeys(bits) { RAW = bits; KEY = await aesKey(bits.slice(0, 32)); HKEY = await hmacKey(bits.slice(32)); }
+async function seal(u8, k) { const iv = crypto.getRandomValues(new Uint8Array(12)), ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k || KEY, u8)); const o = new Uint8Array(12 + ct.length); o.set(iv); o.set(ct, 12); return o; }
+async function open(u8, k) { return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.subarray(0, 12) }, k || KEY, u8.subarray(12))); }
+async function rawFromPw(pw) {   // 合言葉からデータの鍵を取り出す。違えば null
+  const bits = await deriveBits(pw, salt);
+  if (!wrap) return bits;
+  try { return await open(unb64(wrap), await aesKey(bits.slice(0, 32))); } catch (e) { return null; }
+}
+async function checkOk() { try { const r = await openJson(check); return r.ok === 'kakegae'; } catch (e) { return false; } }
 const sealJson = async o => b64(await seal(enc.encode(JSON.stringify(o))));
 const openJson = async s => JSON.parse(dec.decode(await open(unb64(s))));
 
 /* ---------- ロック画面 ---------- */
-let first = false, salt = null, check = null, fid = null;
+let first = false, salt = null, check = null, wrap = null, fid = null;
+const faceMatches = f => !!f && (f.v === 2 ? f.chk === check : true);   // 古い形の登録は、開くときに確かめる
 async function lockInit() {
   const m = await getDoc(doc(db, C_META, 'main'));
   if (!m.exists()) { first = true; $('#lockSub').textContent = '初めて開きます。新しい合言葉を決めてください\n(忘れると二度と開けません)'; $('#pw2').classList.remove('hide'); $('#lockGo').textContent = '決める'; return; }
-  salt = unb64(m.data().salt); check = m.data().check;
+  salt = unb64(m.data().salt); check = m.data().check; wrap = m.data().wrap || null;
   fid = await kvGet('face');
-  if (fid && fid.salt === m.data().salt && window.PublicKeyCredential) { $('#faceGo').classList.remove('hide'); unlockFace(true); }
+  if (faceMatches(fid) && window.PublicKeyCredential) { $('#faceGo').classList.remove('hide'); unlockFace(true); }
 }
 async function finishUnlock() {
   $('#lock').classList.add('hide'); $('#app').classList.remove('hide'); $('#pw').value = $('#pw2').value = '';
   $('#main').innerHTML = '<div class="empty">読み込み中…</div>'; await loadAll();
+  resumeMigrate();
 }
 async function unlock() {
   const pw = $('#pw').value, msg = $('#lockMsg'); msg.textContent = '';
@@ -96,11 +108,15 @@ async function unlock() {
     if (first) {
       if (pw.length < 6) { msg.textContent = '6文字以上にしてください'; return; }
       if (pw !== $('#pw2').value) { msg.textContent = '2つが一致しません'; return; }
-      salt = crypto.getRandomValues(new Uint8Array(16)); await derive(pw, salt);
-      await setDoc(doc(db, C_META, 'main'), { salt: b64(salt), check: await sealJson({ ok: 'kakegae' }), at: serverTimestamp() });
+      salt = crypto.getRandomValues(new Uint8Array(16)); await setKeys(await deriveBits(pw, salt)); PW = pw;
+      check = await sealJson({ ok: 'kakegae' }); wrap = null;
+      await setDoc(doc(db, C_META, 'main'), { salt: b64(salt), check, at: serverTimestamp() }); first = false;
     } else {
-      await derive(pw, salt);
-      try { const r = await openJson(check); if (r.ok !== 'kakegae') throw 0; } catch (e) { KEY = HKEY = null; msg.textContent = '合言葉が違います'; return; }
+      const raw = await rawFromPw(pw);
+      if (raw) await setKeys(raw);
+      if (!raw || !await checkOk()) { KEY = HKEY = RAW = null; msg.textContent = '合言葉が違います'; return; }
+      PW = pw;
+      if (faceMatches(fid) && (fid.v !== 2 || !fid.pw)) await saveFace(fid.cred);   // 顔認証の登録を新しい形にする(合言葉も見られるようになる)
     }
     await finishUnlock();
   } catch (e) { msg.textContent = 'うまくいきませんでした(' + (e.message || e) + ')'; }
@@ -109,9 +125,10 @@ async function unlock() {
 async function unlockFace(auto) {
   if (!fid) return; const msg = $('#lockMsg');
   try {
-    await navigator.credentials.get({ publicKey: { challenge: crypto.getRandomValues(new Uint8Array(32)), allowCredentials: [{ id: fid.cred, type: 'public-key', transports: ['internal'] }], userVerification: 'required', timeout: 60000, rpId: location.hostname } });
-    KEY = fid.key; HKEY = fid.hkey;
-    try { const r = await openJson(check); if (r.ok !== 'kakegae') throw 0; } catch (e) { KEY = HKEY = null; await kvDel('face'); fid = null; $('#faceGo').classList.add('hide'); msg.textContent = '顔認証の登録が古くなりました。合言葉で開いてください'; return; }
+    await faceAuth();
+    if (fid.v === 2) { await setKeys(await open(unb64(fid.raw), fid.dk)); try { PW = fid.pw ? dec.decode(await open(unb64(fid.pw), fid.dk)) : null; } catch (e) { PW = null; } }
+    else { KEY = fid.key; HKEY = fid.hkey; RAW = null; }   // 古い形の登録(データの鍵そのものは取り出せない)
+    if (!await checkOk()) { KEY = HKEY = RAW = PW = null; await kvDel('face'); fid = null; $('#faceGo').classList.add('hide'); msg.textContent = '顔認証の登録が古くなりました。合言葉で開いてください'; return; }
     await finishUnlock();
   } catch (e) { if (!auto) msg.textContent = '顔認証で開けませんでした。合言葉でも開けます'; }
 }
@@ -119,9 +136,29 @@ async function enrollFace() {
   if (!window.PublicKeyCredential) return toast('この端末は顔認証に対応していません');
   try {
     const c = await navigator.credentials.create({ publicKey: { rp: { name: 'かけがえ', id: location.hostname }, user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'kakeru', displayName: 'かける' }, challenge: crypto.getRandomValues(new Uint8Array(32)), pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }], authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' }, timeout: 60000 } });
-    await kvSet('face', { cred: new Uint8Array(c.rawId), key: KEY, hkey: HKEY, salt: b64(salt) });
-    fid = await kvGet('face'); toast(fid ? '顔認証で開けるようにしました' : '登録できませんでした');
+    if (RAW) await saveFace(new Uint8Array(c.rawId));
+    else { await kvSet('face', { cred: new Uint8Array(c.rawId), key: KEY, hkey: HKEY, salt: b64(salt) }); fid = await kvGet('face'); }
+    toast(fid ? '顔認証で開けるようにしました' : '登録できませんでした');
   } catch (e) { toast('登録をやめました'); }
+}
+const faceAuth = () => navigator.credentials.get({ publicKey: { challenge: crypto.getRandomValues(new Uint8Array(32)), allowCredentials: [{ id: fid.cred, type: 'public-key', transports: ['internal'] }], userVerification: 'required', timeout: 60000, rpId: location.hostname } });
+async function saveFace(cred) {   // 顔認証の登録: この端末だけの鍵(取り出し不可)で、データの鍵と合言葉を包んで端末に置く
+  if (!RAW) return;
+  const dk = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const rec = { v: 2, cred, chk: check, dk, raw: b64(await seal(RAW, dk)) };
+  if (PW) rec.pw = b64(await seal(enc.encode(PW), dk));
+  await kvSet('face', rec); fid = await kvGet('face');
+}
+async function showPw() {   // 顔認証をもう一度通したら、合言葉を見せる
+  if (!fid) return toast('先に顔認証をオンにしてください');
+  try { await faceAuth(); } catch (e) { return toast('顔認証できませんでした'); }
+  let pw = null; try { if (fid.v === 2 && fid.pw) pw = dec.decode(await open(unb64(fid.pw), fid.dk)); } catch (e) { }
+  if (!pw) { dlg('<h3>合言葉を見る</h3><div class="stat"><div class="mut" style="font-size:14px">この端末には、まだ合言葉が保存されていません。<br>一度「合言葉」で開くか、合言葉を再設定すると、ここで見られるようになります。</div></div><div class="row"><button class="btn ghost" id="dNo">閉じる</button></div>').querySelector('#dNo').onclick = closeDlg; return; }
+  const b = dlg('<h3>合言葉</h3><div class="stat"><div class="big" style="font-size:22px;word-break:break-all;user-select:text;-webkit-user-select:text" id="pwShow"></div><div class="mut">まわりに人がいないか気をつけてください。30秒で自動で閉じます</div></div><div class="row"><button class="btn ghost" id="pwCopy">コピー</button><button class="btn" id="dNo">閉じる</button></div>');
+  b.querySelector('#pwShow').textContent = pw;
+  b.querySelector('#dNo').onclick = closeDlg;
+  b.querySelector('#pwCopy').onclick = async () => { try { await navigator.clipboard.writeText(pw); toast('コピーしました'); } catch (e) { toast('コピーできませんでした'); } };
+  setTimeout(() => { if ($('#pwShow')) closeDlg(); }, 30000);
 }
 async function relock() { revokeAll(); location.reload(); }
 $('#lockGo').onclick = unlock; $('#faceGo').onclick = () => unlockFace(false); $('#pw').onkeydown = $('#pw2').onkeydown = e => { if (e.key === 'Enter') unlock(); };
@@ -142,8 +179,9 @@ async function ingest(rec) {
 }
 const rebuild = () => { items = [...itemMap.values()].sort((p, q) => q.m.d - p.m.d); };
 async function loadAll() {
-  const sv = await kvGet('salt');
-  if (sv !== b64(salt)) { await docClear(); await cacheClear(); await kvDel('last'); await kvSet('salt', b64(salt)); }   // 合言葉が変わったらキャッシュも作り直す
+  const same = (await kvGet('chk')) === check || (await kvGet('salt')) === b64(salt);
+  if (!same) { await docClear(); await cacheClear(); await kvDel('last'); }   // データの鍵が変わったらキャッシュも作り直す(合言葉だけの変更ならそのまま)
+  await kvSet('chk', check); await kvSet('salt', b64(salt));
   const cached = (await docAll()) || [];
   await Promise.all(cached.map(ingest)); rebuild();
   const fresh = cached.length === 0;
@@ -316,7 +354,7 @@ function renderAlbums() {
 /* ---------- ダイアログ ---------- */
 function dlg(html) { $('#dbox').innerHTML = html; $('#dlg').classList.remove('hide'); return $('#dbox'); }
 function closeDlg() { $('#dlg').classList.add('hide'); $('#dbox').innerHTML = ''; }
-$('#dlg').onclick = e => { if (e.target.id === 'dlg') { closeDlg(); if (dlg.resolve) dlg.resolve(null); } };
+$('#dlg').onclick = e => { if (e.target.id === 'dlg' && !dlg.busy) { closeDlg(); if (dlg.resolve) dlg.resolve(null); } };
 function ask(title, val, max) { return new Promise(res => { dlg.resolve = res; const b = dlg('<h3>' + title + '</h3><input id="dIn" value="' + esc(val) + '" maxlength="' + (max || 30) + '"><div class="row"><button class="btn ghost" id="dNo">やめる</button><button class="btn" id="dOk">決める</button></div>'); const i = b.querySelector('#dIn'); setTimeout(() => i.focus(), 50); b.querySelector('#dNo').onclick = () => { closeDlg(); res(null); }; b.querySelector('#dOk').onclick = () => { closeDlg(); res(i.value.trim() || null); }; }); }
 function confirmDlg(title, okLabel, danger) { return new Promise(res => { dlg.resolve = res; const b = dlg('<h3 style="white-space:pre-line">' + title + '</h3><div class="row"><button class="btn ghost" id="dNo">やめる</button><button class="btn' + (danger ? ' danger' : '') + '" id="dOk">' + okLabel + '</button></div>'); b.querySelector('#dNo').onclick = () => { closeDlg(); res(false); }; b.querySelector('#dOk').onclick = () => { closeDlg(); res(true); }; }); }
 function pickAlbum() { return new Promise(res => { dlg.resolve = res; let h = '<h3>どのアルバムに入れますか?</h3>'; for (const a of albums) h += '<button class="opt" data-id="' + a.id + '">📁 ' + esc(a.name) + '</button>'; h += '<button class="opt" data-id="__new">＋ 新しいアルバム</button><button class="opt" data-id="__none">アルバムから外す</button>'; const b = dlg(h); b.querySelectorAll('.opt').forEach(o => o.onclick = async () => { const id = o.dataset.id; closeDlg(); if (id === '__new') { const n = await ask('アルバムの名前', ''); res(n ? (await newAlbum(n)).id : null); } else res(id); }); }); }
@@ -328,9 +366,11 @@ $('#setBtn').onclick = () => {
   const b = dlg('<h3>保存容量 <small style="color:var(--sub);font-weight:400">(版 v' + APP_VER + ')</small></h3><div class="stat"><div class="big">' + fmtSize(size) + '</div><div>写真 ' + (n - vids - docs) + '枚 / 動画 ' + vids + '本 / ファイル ' + docs + '件(計 ' + n + '件)</div><div class="mut">料金の目安: 月 約' + (yen < 1 ? '1円未満' : Math.round(yen) + '円') + '(1GBあたり約3.5円で計算)<br>※正確な使用量は Firebase コンソールの Storage で確認できます</div></div>' +
     '<h3 style="margin-top:18px">端末のキャッシュ</h3><div class="mut" id="cacheLine" style="line-height:1.8">計算中…</div><button class="opt" id="ccBtn">キャッシュを消す(次に見るとき、また読み込みます)</button>' +
     '<h3 style="margin-top:18px">ロック</h3>' +
-    '<button class="opt" id="fidBtn">' + (fid ? '✓ 顔認証で開く: オン(押すとオフ)' : '顔認証(Face ID)で開けるようにする') + '</button><button class="opt" id="zipBtn">💾 全部まとめて ZIP で保存(パソコン用)</button><button class="opt" id="lkBtn">今すぐロックする</button><div class="row"><button class="btn ghost" id="dNo">閉じる</button></div>');
+    '<button class="opt" id="fidBtn">' + (fid ? '✓ 顔認証で開く: オン(押すとオフ)' : '顔認証(Face ID)で開けるようにする') + '</button>' + (fid ? '<button class="opt" id="pwSee">🔑 合言葉を見る(顔認証)</button>' : '') + '<button class="opt" id="pwReset">🔁 合言葉を変える(再設定)</button><button class="opt" id="zipBtn">💾 全部まとめて ZIP で保存(パソコン用)</button><button class="opt" id="lkBtn">今すぐロックする</button><div class="row"><button class="btn ghost" id="dNo">閉じる</button></div>');
   b.querySelector('#dNo').onclick = closeDlg; b.querySelector('#lkBtn').onclick = relock; b.querySelector('#zipBtn').onclick = () => { closeDlg(); backupZip(); };
-  b.querySelector('#fidBtn').onclick = async () => { closeDlg(); if (fid) { await kvDel('face'); fid = null; toast('顔認証をオフにしました'); } else await enrollFace(); };
+  b.querySelector('#fidBtn').onclick = async () => { closeDlg(); if (fid) { if (!await confirmDlg('顔認証をオフにしますか?\nこの端末に保存した合言葉も消えます', 'オフにする', true)) return; await kvDel('face'); fid = null; toast('顔認証をオフにしました'); } else await enrollFace(); };
+  const ps = b.querySelector('#pwSee'); if (ps) ps.onclick = () => { closeDlg(); showPw(); };
+  b.querySelector('#pwReset').onclick = () => { closeDlg(); resetPw(); };
   cacheBytes().then(cb => { const e = $('#cacheLine'); if (e) e.innerHTML = '一度見た写真を端末にためて、次からは通信せずに表示します（上限 ' + fmtSize(CACHE_CAP) + '）。<br>いま ' + fmtSize(cb) + ' 使用中'; });
   b.querySelector('#ccBtn').onclick = async () => { await cacheClear(); plain.clear(); const e = $('#cacheLine'); if (e) e.innerHTML = 'キャッシュを消しました（0 MB）'; toast('キャッシュを消しました'); };
 };
@@ -619,6 +659,132 @@ lockInit().catch(e => { $('#lockMsg').textContent = '接続できませんでし
 
 window.addEventListener('error', e => { try { toast('エラー: ' + (e.message || '')); } catch (x) { } });
 window.addEventListener('unhandledrejection', e => { try { toast('エラー: ' + ((e.reason && e.reason.message) || e.reason || '')); } catch (x) { } });
+
+/* ---------- 合言葉の再設定 ----------
+   A) データの鍵がわかるとき(合言葉で開いた / 新しい形の顔認証で開いた): 新しい合言葉で鍵を包み直すだけ。すぐ終わる
+   B) 古い形の顔認証で開いたとき: データの鍵を取り出せないので、全部を新しい鍵でかけ直す(途中で止まっても続きからできる) */
+function askPw(title, two, note) {
+  return new Promise(res => {
+    dlg.resolve = res;
+    const b = dlg('<h3>' + title + '</h3>' + (note ? '<div class="note" style="padding-top:0;white-space:pre-line">' + note + '</div>' : '') + '<input id="p1" type="password" autocomplete="new-password" placeholder="' + (two ? '新しい合言葉(6文字以上)' : '合言葉') + '">' + (two ? '<input id="p2" type="password" autocomplete="new-password" placeholder="もう一度" style="margin-top:8px">' : '') + '<div id="pMsg" style="min-height:20px;color:var(--acc2);font-size:13px;margin-top:6px"></div><div class="row"><button class="btn ghost" id="dNo">やめる</button><button class="btn" id="dOk">決める</button></div>');
+    const p1 = b.querySelector('#p1'), p2 = b.querySelector('#p2'), m = b.querySelector('#pMsg'); setTimeout(() => p1.focus(), 50);
+    b.querySelector('#dNo').onclick = () => { closeDlg(); res(null); };
+    const ok = () => { const v = p1.value; if (!v) return; if (two) { if (v.length < 6) return m.textContent = '6文字以上にしてください'; if (v !== p2.value) return m.textContent = '2つが一致しません'; } closeDlg(); res(v); };
+    b.querySelector('#dOk').onclick = ok; [p1, p2].forEach(x => x && (x.onkeydown = e => { if (e.key === 'Enter') ok(); }));
+  });
+}
+async function verifyMe() {   // 変える前に、本人か確かめる(顔認証、なければ今の合言葉)
+  if (fid) { try { await faceAuth(); return true; } catch (e) { toast('顔認証できませんでした'); return false; } }
+  const pw = await askPw('いまの合言葉を入れてください'); if (!pw) return false;
+  toast('確かめています…'); const raw = await rawFromPw(pw);
+  let ok = false; if (raw) { try { await open(unb64(check), await aesKey(raw.slice(0, 32))); ok = true; } catch (e) { } }
+  if (!ok) toast('合言葉が違います'); return ok;
+}
+async function resetPw() {
+  if (migrating) return toast('かけ直しの最中です');
+  if (!await verifyMe()) return;
+  const pend = await kvGet('migrate'), resume = !RAW && pend && pend.oldChk === check && !pend.switched;
+  const np = await askPw('新しい合言葉', true, RAW ? '忘れると二度と開けません。どこかに控えておいてください' : '忘れると二度と開けません。どこかに控えておいてください'); if (!np) return;
+  if (RAW) {
+    try {
+      const ns = crypto.getRandomValues(new Uint8Array(16)), nb = await deriveBits(np, ns), w = b64(await seal(RAW, await aesKey(nb.slice(0, 32))));
+      await setDoc(doc(db, C_META, 'main'), { salt: b64(ns), check, wrap: w, at: serverTimestamp() });
+      salt = ns; wrap = w; PW = np; await kvSet('salt', b64(salt));
+      if (fid) await saveFace(fid.cred);
+      dlg('<h3>合言葉を変えました</h3><div class="stat"><div class="mut" style="font-size:14px;line-height:1.8">次からは新しい合言葉で開いてください。ほかの端末でも新しい合言葉になります。<br>写真やファイルはそのままです。' + (fid ? '<br>⚙︎ →「合言葉を見る」で、いつでも確認できます。' : '') + '</div></div><div class="row"><button class="btn" id="dNo">閉じる</button></div>').querySelector('#dNo').onclick = closeDlg;
+    } catch (e) { toast('変えられませんでした: ' + (e.message || e)); }
+    return;
+  }
+  const size = items.reduce((t, i) => t + (i.m.s || 0), 0);
+  if (!await confirmDlg((resume ? '前回のかけ直しが途中で止まっています。続きから進めます。\n\n' : '') + 'この端末は古い形の顔認証で開いているため、全部(' + items.length + '件・' + fmtSize(size) + ')を一度ダウンロードして、新しい合言葉で暗号をかけ直します。\n\n時間がかかります。Wi-Fi で、画面を開いたままにしてください。\n途中で止まっても、もう一度「合言葉を変える」で続きからできます。終わるまでは、今までの合言葉・顔認証で開けます。', 'かけ直す', false)) return;
+  await migrate(np);
+}
+let migrating = false;
+async function fetchEnc(it) {   // 暗号化されたままの中身(端末にあればそれを使う)
+  const c = await cacheGet(it.id); if (c) return c;
+  for (let k = 1; ; k++) {
+    try { const lim = 60000 + (it.m.s || 0) / 100000 * 1000; return new Uint8Array(await Promise.race([getBytes(ref(st, ST_DIR + it.id)), new Promise((_, rej) => setTimeout(() => rej(new Error('時間切れ')), lim))])); }
+    catch (e) { if (k >= 3) throw e; }
+  }
+}
+async function migrate(np) {
+  migrating = running = true; dlg.busy = true; let wl = null, cancel = false;
+  try { navigator.wakeLock.request('screen').then(l => { wl = l; }).catch(() => { }); } catch (e) { }
+  const box = dlg('<h3>暗号をかけ直しています</h3><div class="stat"><div class="big" id="mN">準備中</div><div class="bar big" style="margin:10px 0"><i id="mBar"></i></div><div class="mut" id="mInfo">この画面を開いたままにしてください</div></div><div class="row"><button class="btn ghost" id="mCancel">いったん止める</button></div>');
+  box.querySelector('#mCancel').onclick = () => { cancel = true; const e = $('#mInfo'); if (e) e.textContent = '止めています…(いま送っている分が終わるまで待ちます)'; };
+  const info = t => { const e = $('#mInfo'); if (e) e.textContent = t; };
+  try {
+    await sync(); rebuild();
+    let pend = await kvGet('migrate');
+    if (!pend || pend.oldChk !== check || pend.switched) pend = { bits: crypto.getRandomValues(new Uint8Array(64)), oldChk: check, done: {}, albs: {} };
+    const NK = await aesKey(pend.bits.slice(0, 32)), NH = await hmacKey(pend.bits.slice(32));
+    if (!pend.check) pend.check = b64(await seal(enc.encode(JSON.stringify({ ok: 'kakegae' })), NK));
+    await kvSet('migrate', pend);
+    const sealJ = async o => b64(await seal(enc.encode(JSON.stringify(o)), NK));
+    for (const a of albums) if (!pend.albs[a.id]) { const nid = hex(crypto.getRandomValues(new Uint8Array(8))); await setDoc(doc(db, C_ALB, nid), { meta: await sealJ({ name: a.name, at: a.at }) }); pend.albs[a.id] = nid; await kvSet('migrate', pend); }
+    const all = items.slice(), todo = all.filter(i => !pend.done[i.id]), failed = [];
+    let n = all.length - todo.length;
+    const show = () => { const e = $('#mN'); if (e) e.textContent = n + ' / ' + all.length; const b = $('#mBar'); if (b) b.style.width = Math.round(n / Math.max(1, all.length) * 100) + '%'; };
+    show();
+    const worker = async () => {
+      for (; ;) {
+        if (cancel) return; const it = todo.shift(); if (!it) return;
+        info('かけ直し中: ' + (it.m.ti || it.m.n || '') + '(' + fmtSize(it.m.s || 0) + ')');
+        try {
+          const pl = await open(await fetchEnc(it));
+          const nid = hex(new Uint8Array(await crypto.subtle.sign('HMAC', NH, pl)));
+          const m = { ...it.m }; if (m.alb) { if (pend.albs[m.alb]) m.alb = pend.albs[m.alb]; else delete m.alb; }
+          const tb = it.tb ? b64(await seal(await open(unb64(it.tb)), NK)) : '';
+          await putBlob(ST_DIR + nid, await seal(pl, NK), () => { });
+          await setDoc(doc(db, C_ITEM, nid), { meta: await sealJ(m), thumb: tb, mod: serverTimestamp() });
+          pend.done[it.id] = nid; await kvSet('migrate', pend);
+        } catch (e) { failed.push((it.m.ti || it.m.n || it.id) + ': ' + (e.message || e)); }
+        n++; show();
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    if (cancel) throw new Error('cancel');
+    if (failed.length) throw new Error(failed.length + '件をかけ直せませんでした。もう一度「合言葉を変える」で続きからできます(' + failed[0] + ')');
+    info('新しい合言葉に切り替えています…');
+    const ns = crypto.getRandomValues(new Uint8Array(16)), nb = await deriveBits(np, ns), w = b64(await seal(pend.bits, await aesKey(nb.slice(0, 32))));
+    await setDoc(doc(db, C_META, 'main'), { salt: b64(ns), check: pend.check, wrap: w, at: serverTimestamp() });
+    pend.switched = true; await kvSet('migrate', pend);
+    salt = ns; wrap = w; check = pend.check; await setKeys(pend.bits); PW = np;
+    if (fid) await saveFace(fid.cred);
+    await cleanupMigrate(pend, info);
+    dlg.busy = false;
+    dlg('<h3>合言葉を変えました</h3><div class="stat"><div class="big">' + all.length + '件</div><div class="mut" style="font-size:14px;line-height:1.8">全部を新しい合言葉でかけ直しました。次からは新しい合言葉で開いてください。<br>ほかの端末の顔認証は、一度新しい合言葉で開いてから、もう一度オンにしてください。' + (fid ? '<br>⚙︎ →「合言葉を見る」で、いつでも確認できます。' : '') + '</div></div><div class="row"><button class="btn" id="dNo">閉じる</button></div>').querySelector('#dNo').onclick = closeDlg;
+  } catch (e) {
+    dlg.busy = false; closeDlg();
+    if (e.message === 'cancel') toast('止めました。続きは「合言葉を変える」からできます');
+    else dlg('<h3>途中で止まりました</h3><div class="stat"><div class="mut" style="font-size:14px;line-height:1.8">' + esc(e.message || String(e)) + '<br>今までの合言葉・顔認証で、これまでどおり開けます。</div></div><div class="row"><button class="btn" id="dNo">閉じる</button></div>').querySelector('#dNo').onclick = closeDlg;
+  } finally { dlg.busy = false; migrating = running = false; try { wl && wl.release(); } catch (e) { } }
+}
+async function cleanupMigrate(pend, info) {   // 切り替えたあと、古い鍵の分を消す
+  const olds = Object.keys(pend.done); let k = 0;
+  for (let i = 0; i < olds.length; i += 8) {
+    await Promise.all(olds.slice(i, i + 8).map(async id => { try { await setDoc(doc(db, C_ITEM, id), { del: 1, mod: serverTimestamp() }); } catch (e) { } try { await deleteObject(ref(st, ST_DIR + id)); } catch (e) { } }));
+    k = Math.min(olds.length, i + 8); if (info) info('古い分を片付けています ' + k + ' / ' + olds.length);
+  }
+  for (const id of Object.keys(pend.albs)) { try { await deleteDoc(doc(db, C_ALB, id)); } catch (e) { } }
+  await kvDel('migrate');
+  itemMap.clear(); seen.clear(); modMap.clear(); plain.clear(); items = []; albums = [];
+  await docClear(); await cacheClear(); await kvDel('last');
+  await loadAll();
+}
+async function resumeMigrate() {   // 開いたとき: 再設定の後片付けが残っていたら続ける
+  try {
+    const pend = await kvGet('migrate'); if (!pend) return;
+    if (pend.switched && pend.check === check) { migrating = running = true; toast('合言葉の切り替えの後片付けをしています'); try { await cleanupMigrate(pend); toast('後片付けが終わりました'); } finally { migrating = running = false; } }
+    else if (pend.oldChk === check) toast('合言葉の再設定が途中です。⚙︎ →「合言葉を変える」で続きからできます');
+    else await kvDel('migrate');
+  } catch (e) { }
+}
+$('#forgot').onclick = () => {
+  dlg('<h3>合言葉を忘れたとき</h3><div class="stat"><div class="mut" style="font-size:14px;line-height:1.9">' +
+    (fid ? '✓ この端末は顔認証がオンです。<br>①「顔認証で開く」で開く<br>② ⚙︎ →「🔑 合言葉を見る」で確認するか、「🔁 合言葉を変える」で新しくする<br><br>' : 'この端末は顔認証がオンになっていません。<br>顔認証をオンにしている別の端末があれば、そちらで開いて ⚙︎ →「合言葉を見る」か「合言葉を変える」を使ってください。<br><br>') +
+    '合言葉は暗号のもとなので、どこにも(作った人にも)保存されていません。顔認証も使えない場合は、だれにも開けません。</div></div><div class="row"><button class="btn" id="dNo">閉じる</button></div>').querySelector('#dNo').onclick = closeDlg;
+};
 
 /* ---------- 全部まとめて ZIP(USB などに残す用。暗号を解いた原本。月ごとのフォルダ) ---------- */
 let zipBusy = false;
